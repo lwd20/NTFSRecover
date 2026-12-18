@@ -77,6 +77,8 @@ static class MakeTestImage
         // Files in free space with no record at all, for --carve
         byte[] jpg = MakeJpeg(), png = MakePng(), pdf = MakePdf(), zip = MakeZip();
         Put(150, jpg); Put(170, png); Put(180, pdf); Put(190, zip);
+        byte[] mp4 = MakeMp4(), ole = MakeOle(), mp3 = MakeMp3(), tif = MakeTiff();
+        Put(200, mp4); Put(205, ole); Put(210, mp3); Put(220, tif);
 
         File.WriteAllBytes(args[0], img);
         Save("expected_photo.jpg", photo);
@@ -86,6 +88,10 @@ static class MakeTestImage
         Save("expected_carve.png", png);
         Save("expected_carve.pdf", pdf);
         Save("expected_carve.zip", zip);
+        Save("expected_carve.mp4", mp4);
+        Save("expected_carve.hwp", ole);
+        Save("expected_carve.mp3", mp3);
+        Save("expected_carve.tif", tif);
         Console.WriteLine("test image written");
     }
 
@@ -150,6 +156,79 @@ static class MakeTestImage
         o.AddRange(BitConverter.GetBytes(cdSize)); o.AddRange(BitConverter.GetBytes(cdOff));
         o.AddRange(new byte[2]);
         return o.ToArray();
+    }
+
+    static void BE(List<byte> o, uint v) { o.Add((byte)(v >> 24)); o.Add((byte)(v >> 16)); o.Add((byte)(v >> 8)); o.Add((byte)v); }
+
+    static void Box(List<byte> o, string type, byte[] body)
+    {
+        BE(o, (uint)(8 + body.Length));
+        o.AddRange(Encoding.ASCII.GetBytes(type));
+        o.AddRange(body);
+    }
+
+    static byte[] MakeMp4()
+    {
+        var o = new List<byte>();
+        Box(o, "ftyp", Encoding.ASCII.GetBytes("isom\0\0\0\x01isomavc1"));
+        Box(o, "moov", Pattern(200, 3));
+        Box(o, "mdat", Pattern(5000, 11));
+        return o.ToArray();
+    }
+
+    // Minimal OLE compound file shaped like an HWP document: sector 0 = FAT, 1 = directory, 2-5 = data
+    static byte[] MakeOle()
+    {
+        var f = new byte[512 * 7];
+        new byte[] { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 }.CopyTo(f, 0);
+        BitConverter.GetBytes((ushort)0x3E).CopyTo(f, 0x18);
+        BitConverter.GetBytes((ushort)3).CopyTo(f, 0x1A);
+        BitConverter.GetBytes((ushort)0xFFFE).CopyTo(f, 0x1C);
+        BitConverter.GetBytes((ushort)9).CopyTo(f, 0x1E);
+        BitConverter.GetBytes((ushort)6).CopyTo(f, 0x20);
+        BitConverter.GetBytes(1).CopyTo(f, 0x2C);            // one FAT sector
+        BitConverter.GetBytes(1).CopyTo(f, 0x30);            // directory starts at sector 1
+        BitConverter.GetBytes(0xFFFFFFFE).CopyTo(f, 0x3C);
+        BitConverter.GetBytes(0xFFFFFFFE).CopyTo(f, 0x44);
+        for (int i = 0; i < 109; i++) BitConverter.GetBytes(i == 0 ? 0u : 0xFFFFFFFF).CopyTo(f, 0x4C + i * 4);
+        int fat = 512;                                        // sector 0
+        for (int i = 0; i < 128; i++) BitConverter.GetBytes(0xFFFFFFFF).CopyTo(f, fat + i * 4);
+        BitConverter.GetBytes(0xFFFFFFFD).CopyTo(f, fat);     // sector 0 is the FAT
+        BitConverter.GetBytes(0xFFFFFFFE).CopyTo(f, fat + 4); // sector 1: directory
+        for (int s = 2; s <= 5; s++) BitConverter.GetBytes(s == 5 ? 0xFFFFFFFE : (uint)(s + 1)).CopyTo(f, fat + s * 4);
+        Encoding.Unicode.GetBytes("Root Entry").CopyTo(f, 1024);
+        Encoding.Unicode.GetBytes("FileHeader").CopyTo(f, 1024 + 128);
+        Encoding.ASCII.GetBytes("HWP Document File").CopyTo(f, 1536);
+        for (int i = 1600; i < f.Length; i++) f[i] = (byte)(i % 251 + 1);
+        return f;
+    }
+
+    static byte[] MakeMp3()
+    {
+        var o = new List<byte> { (byte)'I', (byte)'D', (byte)'3', 3, 0, 0, 0, 0, 0, 0 };
+        for (int k = 0; k < 20; k++)
+        {
+            o.AddRange(new byte[] { 0xFF, 0xFB, 0x90, 0x00 });          // MPEG1 Layer III, 128 kbps, 44.1 kHz
+            for (int i = 4; i < 417; i++) o.Add((byte)((i * 7 + k) % 200 + 1));
+        }
+        return o.ToArray();
+    }
+
+    static byte[] MakeTiff()
+    {
+        var f = new byte[2100];
+        Encoding.ASCII.GetBytes("II*\0").CopyTo(f, 0);
+        BitConverter.GetBytes(8).CopyTo(f, 4);
+        BitConverter.GetBytes((ushort)3).CopyTo(f, 8);
+        int e = 10;
+        Action<ushort, ushort, uint> entry = (tag, type, val) =>
+        {
+            BitConverter.GetBytes(tag).CopyTo(f, e); BitConverter.GetBytes(type).CopyTo(f, e + 2);
+            BitConverter.GetBytes(1).CopyTo(f, e + 4); BitConverter.GetBytes(val).CopyTo(f, e + 8); e += 12;
+        };
+        entry(256, 4, 40); entry(273, 4, 100); entry(279, 4, 2000);
+        for (int i = 100; i < 2100; i++) f[i] = (byte)(i % 13 + 1);
+        return f;
     }
 
     // Encodes (length, LCN) pairs as data runs

@@ -1,5 +1,5 @@
 ﻿/*
- * NtfsRecover - deleted file recovery for NTFS
+ * NTFSRecover - deleted file recovery for NTFS
  *
  * Copyright (c) 2026 Jylees. All rights reserved.
  * This file is published for viewing only. See LICENSE in the repository for terms.
@@ -19,6 +19,13 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
+[assembly: System.Reflection.AssemblyTitle("NTFSRecover - deleted file recovery")]
+[assembly: System.Reflection.AssemblyProduct("NTFSRecover")]
+[assembly: System.Reflection.AssemblyCompany("Jyle2.kr")]
+[assembly: System.Reflection.AssemblyCopyright("(c) 2026 Jylees. Made by Jyle2.kr")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+
 namespace NtfsRecover
 {
     interface IRawSource : IDisposable
@@ -30,6 +37,10 @@ namespace NtfsRecover
     class ImageSource : IRawSource
     {
         readonly FileStream fs;
+        // Test and demo aid: caps the read speed (MB/s) so progress can be watched on a small image.
+        public static double ThrottleMBps = 0;
+        readonly System.Diagnostics.Stopwatch clock = new System.Diagnostics.Stopwatch();
+        long readBytes;
         public ImageSource(string path)
         {
             fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
@@ -45,6 +56,14 @@ namespace NtfsRecover
                 int n = fs.Read(buf, total, count - total);
                 if (n <= 0) break;
                 total += n;
+            }
+            if (ThrottleMBps > 0)
+            {
+                if (!clock.IsRunning) clock.Start();
+                readBytes += count;
+                double due = readBytes / (ThrottleMBps * 1048576.0) * 1000 - clock.Elapsed.TotalMilliseconds;
+                if (due < -300) { clock.Restart(); readBytes = 0; due = 0; }   // idle time is not saved up for a burst later
+                if (due > 1) System.Threading.Thread.Sleep((int)due);
             }
             return buf;
         }
@@ -77,7 +96,7 @@ namespace NtfsRecover
         {
             // The MFT change from a file deleted moments ago may still be only in the cache,
             // so flush the volume first (FlushFileBuffers on a volume handle flushes all of it; needs admin).
-            // A busy system drive can take long to flush, so wait at most 10 seconds and carry on.
+            // A busy system drive can take long to flush, so wait at most 3 seconds and carry on.
             Console.Write("[*] Flushing the disk cache... ");
             var flusher = new System.Threading.Thread(() =>
             {
@@ -88,7 +107,7 @@ namespace NtfsRecover
             });
             flusher.IsBackground = true;
             flusher.Start();
-            Console.WriteLine(flusher.Join(10000) ? "done" : "took over 10 s, skipped");
+            Console.WriteLine(flusher.Join(3000) ? "done" : "took over 3 s, skipped");
             h = CreateFile(@"\\.\" + letter + ":", GENERIC_READ, FILE_SHARE_READ_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
             if (h.IsInvalid)
             {
@@ -158,6 +177,7 @@ namespace NtfsRecover
         public List<Run> Runs;
         public string Path;       // for display (marks deleted folders)
         public string CleanPath;  // for matching (\Users\me\test.txt), null when the path is unknown
+        public string RecycledFile = null;   // set for an item still in the Recycle Bin: the $R file holding it
     }
 
     class DirInfo
@@ -169,19 +189,601 @@ namespace NtfsRecover
         public bool InUse;
     }
 
-    class Ntfs
+    // What every supported file system shares: reading clusters, writing out a deleted
+    // file's content, the free-space map and carving. Ntfs, Fat and ExFat fill in the rest.
+    abstract class Volume
+    {
+        protected IRawSource src;
+        public int ClusterSize;
+        public long TotalClusters;   // highest cluster number + 1
+        public virtual long FirstCluster { get { return 0; } }
+        public abstract string FsName { get; }
+        public abstract string Describe();
+        public abstract long ClusterOffset(long cluster);
+        public virtual void LoadBitmap() { }
+        public virtual string ScanText { get { return "Reading the folders"; } }
+
+        // Every deleted file found, with Path / CleanPath filled in. progress(done, total).
+        public abstract List<Rec> ScanDeleted(Action<long, long> progress);
+
+        public static Volume Open(IRawSource s)
+        {
+            byte[] b = s.Read(0, 512);
+            string oem = Encoding.ASCII.GetString(b, 3, 8);
+            if (oem == "NTFS    ") return new Ntfs(s);
+            if (oem == "EXFAT   ") return new ExFat(s, b);
+            if (Fat.Looks(b)) return new Fat(s, b);
+            throw new InvalidDataException("This is not an NTFS, FAT32 or exFAT volume.");
+        }
+
+        public static bool LooksLikeVolume(byte[] b)
+        {
+            if (b.Length < 512) return false;
+            string oem = Encoding.ASCII.GetString(b, 3, 8);
+            return oem == "NTFS    " || oem == "EXFAT   " || Fat.Looks(b);
+        }
+
+        // True when the first cluster of a non-resident file reads back as zeros:
+        // on SSDs that usually means TRIM already wiped it.
+        public bool FirstClusterZero(Rec r)
+        {
+            if (r.Resident || r.Runs == null || r.DataSize == 0) return false;
+            foreach (Run run in r.Runs)
+            {
+                if (run.Lcn < 0) continue;
+                if (run.Lcn >= TotalClusters) return false;
+                int n = (int)Math.Min(ClusterSize, r.DataSize);
+                return AllZero(src.Read(ClusterOffset(run.Lcn), n), n);
+            }
+            return false;
+        }
+
+        // The first bytes of a file, for previews. Stops at max bytes.
+        public byte[] ReadHead(Rec r, int max)
+        {
+            if (r.Resident) return r.ResidentData ?? new byte[0];
+            if (r.Runs == null) return new byte[0];
+            long want = Math.Min(r.DataSize, max);
+            var ms = new MemoryStream();
+            foreach (Run run in r.Runs)
+            {
+                if (ms.Length >= want) break;
+                long runBytes = Math.Min(run.Length * (long)ClusterSize, want - ms.Length);
+                if (run.Lcn >= 0 && run.Lcn + run.Length > TotalClusters) break;
+                for (long done = 0; done < runBytes; )
+                {
+                    int n = (int)Math.Min(4 << 20, runBytes - done);
+                    byte[] buf = run.Lcn < 0 ? new byte[n] : src.Read(ClusterOffset(run.Lcn) + done, n);
+                    ms.Write(buf, 0, n);
+                    done += n;
+                }
+            }
+            return ms.ToArray();
+        }
+
+        // Copies the whole volume to a file, so recovery can work from a frozen copy.
+        public long TotalBytes;
+        public void SaveImage(string path, Action<long, long> progress)
+        {
+            const int Chunk = 4 << 20;
+            using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+            {
+                for (long done = 0; done < TotalBytes; )
+                {
+                    int n = (int)Math.Min(Chunk, TotalBytes - done);
+                    byte[] buf = src.Read(done, n);
+                    fs.Write(buf, 0, n);
+                    done += n;
+                    if (progress != null) progress(done, TotalBytes);
+                }
+            }
+        }
+
+        // Called with the byte count after each write, on the thread doing the extraction.
+        // The GUI uses it for progress, and to stop in the middle of a large file.
+        [ThreadStatic] public static Action<long> Written = null;
+
+        // Writes the content to output. Returns whether any non-zero byte was seen.
+        // SSDs often return zeros for TRIMmed clusters, so this tells "already erased" apart.
+        public virtual bool ExtractTo(Rec rec, Stream output, out string problem)
+        {
+            problem = null;
+            if (rec.Resident)
+            {
+                output.Write(rec.ResidentData, 0, rec.ResidentData.Length);
+                if (Written != null) Written(rec.ResidentData.Length);
+                return !AllZero(rec.ResidentData, rec.ResidentData.Length);
+            }
+            bool nonZero = false;
+            long remaining = rec.DataSize;
+            const int Chunk = 4 << 20;
+            foreach (Run run in rec.Runs)
+            {
+                if (remaining <= 0) break;
+                long runBytes = Math.Min(run.Length * ClusterSize, remaining);
+                if (run.Lcn >= 0 && (run.Lcn + run.Length) > TotalClusters)
+                {
+                    problem = "cluster location is outside the volume (damaged record)";
+                    return nonZero;
+                }
+                if (run.Lcn == -2) problem = (rec.LostClusters * ClusterSize) + " bytes could not be located and were filled with zeros";
+                for (long done = 0; done < runBytes; )
+                {
+                    int n = (int)Math.Min(Chunk, runBytes - done);
+                    byte[] buf = run.Lcn < 0 ? new byte[n] : src.Read(ClusterOffset(run.Lcn) + done, n);
+                    if (!nonZero && run.Lcn >= 0 && !AllZero(buf, n)) nonZero = true;
+                    output.Write(buf, 0, n);
+                    done += n;
+                    if (Written != null) Written(n);
+                }
+                remaining -= runBytes;
+            }
+            if (remaining > 0) problem = remaining + " bytes could not be filled (location data missing)";
+            return nonZero;
+        }
+
+        protected static bool AllZero(byte[] b, int n)
+        {
+            for (int i = 0; i < n; i++) if (b[i] != 0) return false;
+            return true;
+        }
+
+        // ---- Cluster bitmap ---------------------------------------------
+        // The free-space map has one bit per cluster (NTFS $Bitmap, the FAT itself, the exFAT allocation bitmap): 1 = in use. It tells whether the
+        // clusters of a deleted file have been taken by another file since, and which
+        // clusters are free for carving.
+
+        protected byte[] bitmap;
+        protected long bitmapBase;   // bit 0 of the map is this cluster (2 on exFAT)
+        public bool HasBitmap { get { return bitmap != null; } }
+
+
+        public bool InUse(long lcn)
+        {
+            if (bitmap == null || lcn < 0) return false;
+            long c = lcn - bitmapBase;
+            if (c < 0) return true;
+            long i = c >> 3;
+            return i >= bitmap.Length || (bitmap[i] & (1 << (int)(c & 7))) != 0;
+        }
+
+        // Percent of the file's clusters now used by something else, or -1 when unknown.
+        public int OverwrittenPercent(Rec r)
+        {
+            if (bitmap == null || r.Runs == null) return -1;
+            long total = 0, used = 0;
+            foreach (Run run in r.Runs)
+            {
+                if (run.Lcn < 0) continue;
+                for (long k = 0; k < run.Length; k++)
+                {
+                    total++;
+                    if (InUse(run.Lcn + k)) used++;
+                }
+            }
+            return total == 0 ? -1 : (int)(used * 100 / total);
+        }
+
+        // ---- Carving ----------------------------------------------------
+        // When no record is left, free clusters are scanned for known file headers, and each
+        // format is followed to its end marker. Only files stored in one piece come back whole,
+        // and the original names are not known.
+
+        class Carver
+        {
+            public string Ext;
+            public byte[] Sig;
+            public int SigAt;                        // where the signature sits (MP4 has it at byte 4)
+            public Func<byte[], int, int, long> End;   // (buffer, length, cluster size) -> length, 0 = need more, -1 = not this format
+            public Func<byte[], long, string> Kind;  // picks the extension from the content, optional
+        }
+
+        static readonly Carver[] Carvers =
+        {
+            new Carver { Ext = "jpg", Sig = new byte[] { 0xFF, 0xD8, 0xFF }, End = JpegEnd },
+            new Carver { Ext = "png", Sig = new byte[] { 0x89, (byte)'P', (byte)'N', (byte)'G', 0x0D, 0x0A, 0x1A, 0x0A }, End = PngEnd },
+            new Carver { Ext = "pdf", Sig = Encoding.ASCII.GetBytes("%PDF-"), End = PdfEnd },
+            new Carver { Ext = "zip", Sig = new byte[] { (byte)'P', (byte)'K', 3, 4 }, End = ZipEnd, Kind = ZipKind },
+            new Carver { Ext = "mp4", Sig = Encoding.ASCII.GetBytes("ftyp"), SigAt = 4, End = Mp4End, Kind = Mp4Kind },
+            new Carver { Ext = "ole", Sig = new byte[] { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 }, End = OleEnd, Kind = OleKind },
+            new Carver { Ext = "mp3", Sig = Encoding.ASCII.GetBytes("ID3"), End = Mp3End },
+            new Carver { Ext = "tif", Sig = new byte[] { (byte)'I', (byte)'I', 42, 0 }, End = TiffEnd, Kind = TiffKind },
+            new Carver { Ext = "tif", Sig = new byte[] { (byte)'M', (byte)'M', 0, 42 }, End = TiffEnd, Kind = TiffKind },
+        };
+
+        static int BE16(byte[] b, int p) { return (b[p] << 8) | b[p + 1]; }
+        static long BE32(byte[] b, int p) { return ((long)b[p] << 24) | ((long)b[p + 1] << 16) | ((long)b[p + 2] << 8) | b[p + 3]; }
+
+        static long JpegEnd(byte[] b, int n, int cs)
+        {
+            int p = 2;
+            while (true)
+            {
+                if (p + 4 > n) return 0;
+                if (b[p] != 0xFF) return -1;
+                while (p < n && b[p] == 0xFF) p++;
+                if (p + 3 > n) return 0;
+                byte m = b[p]; p++;
+                if (m == 0xD9) return p;
+                if ((m >= 0xD0 && m <= 0xD7) || m == 0x01) continue;
+                int len = BE16(b, p);
+                if (len < 2) return -1;
+                p += len;
+                if (m == 0xDA)
+                {
+                    while (true)
+                    {
+                        if (p + 2 > n) return 0;
+                        if (b[p] == 0xFF)
+                        {
+                            byte nb = b[p + 1];
+                            if (nb == 0x00 || (nb >= 0xD0 && nb <= 0xD7)) { p += 2; continue; }
+                            if (nb == 0xFF) { p++; continue; }
+                            break;
+                        }
+                        p++;
+                    }
+                }
+            }
+        }
+
+        static long PngEnd(byte[] b, int n, int cs)
+        {
+            long p = 8;
+            while (true)
+            {
+                if (p + 12 > n) return 0;
+                long len = BE32(b, (int)p);
+                if (len > 0x7FFFFFFF) return -1;
+                for (int i = 4; i < 8; i++)
+                {
+                    byte c = b[p + i];
+                    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) return -1;
+                }
+                bool iend = b[p + 4] == 'I' && b[p + 5] == 'E' && b[p + 6] == 'N' && b[p + 7] == 'D';
+                p += 12 + len;
+                if (iend) return p <= n ? p : 0;
+            }
+        }
+
+        static long PdfEnd(byte[] b, int n, int cs)
+        {
+            for (int p = 5; p + 5 <= n; p++)
+            {
+                if (b[p] != '%' || b[p + 1] != '%' || b[p + 2] != 'E' || b[p + 3] != 'O' || b[p + 4] != 'F') continue;
+                int e = p + 5;
+                while (e < n && (b[e] == '\r' || b[e] == '\n')) e++;
+                // An incrementally saved PDF has several %%EOF marks; the real end is followed
+                // by zeros up to the end of the cluster.
+                long clusterEnd = ((long)e + cs - 1) / cs * cs;
+                if (clusterEnd > n) return 0;
+                bool zeros = true;
+                for (long k = e; k < clusterEnd; k++) if (b[k] != 0) { zeros = false; break; }
+                if (zeros) return e;
+            }
+            return 0;
+        }
+
+        static long ZipEnd(byte[] b, int n, int cs)
+        {
+            for (int p = 4; p + 22 <= n; p++)
+            {
+                if (b[p] != 'P' || b[p + 1] != 'K' || b[p + 2] != 5 || b[p + 3] != 6) continue;
+                long cdSize = BitConverter.ToUInt32(b, p + 12), cdOff = BitConverter.ToUInt32(b, p + 16);
+                int clen = BitConverter.ToUInt16(b, p + 20);
+                if (cdOff + cdSize != p) continue;
+                if (p + 22 + clen > n) return 0;
+                return p + 22 + clen;
+            }
+            return 0;
+        }
+
+        // Office files are ZIP archives; name them by what is inside.
+        static string ZipKind(byte[] b, long n)
+        {
+            string head = Encoding.ASCII.GetString(b, 0, (int)Math.Min(n, 1 << 16));
+            if (head.IndexOf("[Content_Types].xml", StringComparison.Ordinal) < 0) return "zip";
+            if (head.IndexOf("word/", StringComparison.Ordinal) >= 0) return "docx";
+            if (head.IndexOf("xl/", StringComparison.Ordinal) >= 0) return "xlsx";
+            if (head.IndexOf("ppt/", StringComparison.Ordinal) >= 0) return "pptx";
+            return "zip";
+        }
+
+
+        // ---- More formats for carving ------------------------------------
+
+        static bool IsBoxType(byte[] b, int p)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                byte c = b[p + i];
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == 0xA9)) return false;
+            }
+            return true;
+        }
+
+        // MP4 / MOV / HEIC / 3GP: a chain of boxes, each starting with its size.
+        // The file ends where the chain stops, once both the movie header (moov) and data (mdat) were seen.
+        static long Mp4End(byte[] b, int n, int cs)
+        {
+            long p = 0;
+            bool moov = false, mdat = false;
+            while (true)
+            {
+                if (p + 16 > n) return 0;
+                if (!IsBoxType(b, (int)p + 4)) return moov && mdat ? p : -1;
+                long size = BE32(b, (int)p);
+                if (size == 1) size = (BE32(b, (int)p + 8) << 32) | BE32(b, (int)p + 12);
+                else if (size == 0) return -1;   // "to the end of the file": the length is unknown
+                if (size < 8) return moov && mdat ? p : -1;
+                string type = Encoding.ASCII.GetString(b, (int)p + 4, 4);
+                if (type == "moov") moov = true;
+                if (type == "mdat") mdat = true;
+                if (p == 0 && type != "ftyp") return -1;
+                p += size;
+                if (moov && mdat && p > n) return 0;
+            }
+        }
+
+        static string Mp4Kind(byte[] b, long n)
+        {
+            string brand = Encoding.ASCII.GetString(b, 8, 4);
+            if (brand == "qt  ") return "mov";
+            if (brand.StartsWith("hei") || brand == "mif1" || brand == "msf1") return "heic";
+            if (brand.StartsWith("3g")) return "3gp";
+            if (brand.StartsWith("M4A")) return "m4a";
+            return "mp4";
+        }
+
+        // HWP, DOC, XLS, PPT, MSG: OLE compound files. The size follows from the highest sector
+        // the allocation table (FAT) marks as used.
+        static long OleEnd(byte[] b, int n, int cs)
+        {
+            if (n < 512) return 0;
+            int shift = BitConverter.ToUInt16(b, 0x1E);
+            if (shift != 9 && shift != 12) return -1;
+            int ss = 1 << shift;
+            long fatSectors = BitConverter.ToUInt32(b, 0x2C);
+            if (fatSectors == 0 || fatSectors > 109) return -1;   // larger files keep more of the table elsewhere
+            long maxUsed = -1;
+            for (int i = 0; i < fatSectors; i++)
+            {
+                long sec = BitConverter.ToUInt32(b, 0x4C + i * 4);
+                if (sec >= 0xFFFFFFFA) return -1;
+                long off = (sec + 1) * ss;
+                if (off + ss > n) return off + ss > (256L << 20) ? -1 : 0;
+                for (int k = 0; k < ss / 4; k++)
+                    if (BitConverter.ToUInt32(b, (int)(off + k * 4)) != 0xFFFFFFFF) maxUsed = (long)i * (ss / 4) + k;
+            }
+            if (maxUsed < 0) return -1;
+            long end = (maxUsed + 2) * ss;
+            return end <= n ? end : 0;
+        }
+
+        static bool HasText(byte[] b, long n, string s, bool utf16)
+        {
+            byte[] pat = utf16 ? Encoding.Unicode.GetBytes(s) : Encoding.ASCII.GetBytes(s);
+            long lim = Math.Min(n, b.Length) - pat.Length;
+            for (long i = 0; i <= lim; i++)
+            {
+                int k = 0;
+                while (k < pat.Length && b[i + k] == pat[k]) k++;
+                if (k == pat.Length) return true;
+            }
+            return false;
+        }
+
+        static string OleKind(byte[] b, long n)
+        {
+            if (HasText(b, n, "HWP Document File", false) || HasText(b, n, "HwpSummaryInformation", true)) return "hwp";
+            if (HasText(b, n, "WordDocument", true)) return "doc";
+            if (HasText(b, n, "Workbook", true) || HasText(b, n, "Book", true)) return "xls";
+            if (HasText(b, n, "PowerPoint Document", true)) return "ppt";
+            if (HasText(b, n, "__substg1.0_", true)) return "msg";
+            return "ole";
+        }
+
+        static readonly int[] Mp3Rate1 = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
+        static readonly int[] Mp3Rate2 = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 };
+        static readonly int[,] Mp3Freq = { { 11025, 12000, 8000 }, { 0, 0, 0 }, { 22050, 24000, 16000 }, { 44100, 48000, 32000 } };
+
+        // MP3 with an ID3 tag: skip the tag, then walk MPEG audio frames until they stop.
+        static long Mp3End(byte[] b, int n, int cs)
+        {
+            if (n < 10) return 0;
+            long p = 10 + ((b[6] & 0x7F) << 21 | (b[7] & 0x7F) << 14 | (b[8] & 0x7F) << 7 | (b[9] & 0x7F));
+            if ((b[5] & 0x10) != 0) p += 10;   // footer
+            int frames = 0;
+            while (true)
+            {
+                if (p + 4 > n) return 0;
+                if (b[p] != 0xFF || (b[p + 1] & 0xE0) != 0xE0) break;
+                int ver = (b[p + 1] >> 3) & 3, layer = (b[p + 1] >> 1) & 3;
+                int rateIdx = b[p + 2] >> 4, freqIdx = (b[p + 2] >> 2) & 3, pad = (b[p + 2] >> 1) & 1;
+                if (ver == 1 || layer != 1 || freqIdx == 3) break;   // Layer III only
+                int rate = (ver == 3 ? Mp3Rate1 : Mp3Rate2)[rateIdx] * 1000;
+                int freq = Mp3Freq[ver, freqIdx];
+                if (rate == 0 || freq == 0) break;
+                int len = (ver == 3 ? 144 : 72) * rate / freq + pad;
+                p += len;
+                frames++;
+            }
+            if (frames < 10) return -1;
+            if (p + 128 <= n && b[p] == 'T' && b[p + 1] == 'A' && b[p + 2] == 'G') p += 128;   // ID3v1 at the end
+            return p;
+        }
+
+        // TIFF and camera RAW files (CR2, NEF, ARW, DNG): walk the image directories and take the
+        // furthest byte that any strip, tile, preview or value points to.
+        static long TiffEnd(byte[] b, int n, int cs)
+        {
+            bool le = b[0] == 'I';
+            Func<long, long> u16 = p => le ? (b[p] | (b[p + 1] << 8)) : ((b[p] << 8) | b[p + 1]);
+            Func<long, long> u32 = p => le ? ((long)b[p] | ((long)b[p + 1] << 8) | ((long)b[p + 2] << 16) | ((long)b[p + 3] << 24))
+                                           : (((long)b[p] << 24) | ((long)b[p + 1] << 16) | ((long)b[p + 2] << 8) | b[p + 3]);
+            long end = 8;
+            bool needMore = false;
+            var todo = new Stack<long>();
+            var seen = new HashSet<long>();
+            todo.Push(u32(4));
+            int[] typeSize = { 0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4 };
+            while (todo.Count > 0 && seen.Count < 64)
+            {
+                long ifd = todo.Pop();
+                if (ifd < 8 || !seen.Add(ifd)) continue;
+                if (ifd > (256L << 20)) return -1;
+                if (ifd + 2 > n) { needMore = true; continue; }
+                long count = u16(ifd);
+                if (count == 0 || count > 1000) return seen.Count == 1 ? -1 : end;
+                if (ifd + 2 + count * 12 + 4 > n) { needMore = true; continue; }
+                end = Math.Max(end, ifd + 2 + count * 12 + 4);
+                var offs = new Dictionary<int, List<long>>();
+                for (long e = ifd + 2; e < ifd + 2 + count * 12; e += 12)
+                {
+                    int tag = (int)u16(e), type = (int)u16(e + 2);
+                    long cnt = u32(e + 4);
+                    if (type < 1 || type > 13) continue;
+                    long bytes = cnt * typeSize[type];
+                    long valOff = bytes > 4 ? u32(e + 8) : e + 8;
+                    if (bytes > 4) end = Math.Max(end, valOff + bytes);
+                    if (tag == 273 || tag == 279 || tag == 324 || tag == 325 || tag == 513 || tag == 514 || tag == 330 || tag == 34665)
+                    {
+                        if (valOff + bytes > n) { needMore = true; continue; }
+                        var vals = new List<long>();
+                        for (long k = 0; k < cnt && k < 100000; k++)
+                            vals.Add(type == 3 ? u16(valOff + k * 2) : u32(valOff + k * 4));
+                        offs[tag] = vals;
+                    }
+                }
+                Action<int, int> pair = (oTag, lTag) =>
+                {
+                    List<long> o, l;
+                    if (!offs.TryGetValue(oTag, out o) || !offs.TryGetValue(lTag, out l)) return;
+                    for (int k = 0; k < o.Count && k < l.Count; k++) end = Math.Max(end, o[k] + l[k]);
+                };
+                pair(273, 279); pair(324, 325); pair(513, 514);
+                List<long> subs;
+                if (offs.TryGetValue(330, out subs)) foreach (long s in subs) todo.Push(s);
+                if (offs.TryGetValue(34665, out subs)) foreach (long s in subs) todo.Push(s);
+                todo.Push(u32(ifd + 2 + count * 12));
+            }
+            if (end > (256L << 20)) return -1;
+            if (needMore || end > n) return 0;
+            return end;
+        }
+
+        static string TiffKind(byte[] b, long n)
+        {
+            if (b[8] == 'C' && b[9] == 'R') return "cr2";
+            long lim = Math.Min(n, 1 << 16);
+            if (HasText(b, lim, "NIKON", false)) return "nef";
+            if (HasText(b, lim, "SONY", false)) return "arw";
+            if (HasText(b, lim, "FUJIFILM", false)) return "raf";
+            if (HasText(b, lim, "OLYMPUS", false)) return "orf";
+            if (HasText(b, lim, "PENTAX", false)) return "pef";
+            return "tif";
+        }
+
+        static bool StartsWith(byte[] b, int off, byte[] sig)
+        {
+            if (off + sig.Length > b.Length) return false;
+            for (int i = 0; i < sig.Length; i++) if (b[off + i] != sig[i]) return false;
+            return true;
+        }
+
+        // Scans free clusters and writes every file found to outDir. Returns the number of files.
+        public int Carve(string outDir, long maxSize, Action<long, string, long, string> onFile, Action<long, long> progress)
+        {
+            if (bitmap == null) throw new InvalidDataException("Could not read the cluster bitmap ($Bitmap), so free space is unknown.");
+            const int ChunkClusters = 256;
+            int found = 0;
+            // Progress counts free clusters only: those are the ones read, so it tracks the time spent.
+            long freeTotal = 0, freeDone = 0;
+            for (long c = FirstCluster; c < TotalClusters; c++) if (!InUse(c)) freeTotal++;
+            long lcn = FirstCluster;
+            if (progress != null) progress(0, freeTotal);
+            while (lcn < TotalClusters)
+            {
+                if (InUse(lcn)) { lcn++; continue; }
+                long runEnd = lcn;
+                while (runEnd < TotalClusters && runEnd - lcn < ChunkClusters && !InUse(runEnd)) runEnd++;
+                byte[] chunk = src.Read(ClusterOffset(lcn), (int)((runEnd - lcn) * ClusterSize));
+                long next = runEnd;
+                for (long k = 0; k < runEnd - lcn; k++)
+                {
+                    int off = (int)(k * ClusterSize);
+                    Carver cv = null;
+                    foreach (Carver c in Carvers) if (StartsWith(chunk, off + c.SigAt, c.Sig)) { cv = c; break; }
+                    if (cv == null) continue;
+
+                    long start = lcn + k;
+                    byte[] buf;
+                    long end = FollowFile(start, cv, maxSize, out buf);
+                    if (end <= 0) continue;
+
+                    string ext = cv.Kind != null ? cv.Kind(buf, end) : cv.Ext;
+                    string dest = Path.Combine(outDir, "carved_" + start + "." + ext);
+                    using (var fs = new FileStream(dest, FileMode.Create, FileAccess.Write)) fs.Write(buf, 0, (int)end);
+                    found++;
+                    if (onFile != null) onFile(start, ext, end, Path.GetFileName(dest));
+                    next = start + (end + ClusterSize - 1) / ClusterSize;
+                    break;
+                }
+                long newLcn = Math.Max(next, lcn + 1);
+                freeDone = Math.Min(freeTotal, freeDone + (newLcn - lcn));
+                lcn = newLcn;
+                if (progress != null) progress(freeDone, freeTotal);
+            }
+            if (progress != null) progress(freeTotal, freeTotal);
+            return found;
+        }
+
+        // Reads free clusters from start onward until the format's end marker is found.
+        long FollowFile(long start, Carver cv, long maxSize, out byte[] buf)
+        {
+            buf = new byte[Math.Min(maxSize, 1L << 20)];
+            int len = 0;
+            long lcn = start;
+            while (len + ClusterSize <= maxSize)
+            {
+                if (lcn != start && (lcn >= TotalClusters || InUse(lcn))) return 0;   // free space ends
+                if (len + ClusterSize > buf.Length)
+                {
+                    byte[] bigger = new byte[Math.Min(maxSize, (long)buf.Length * 2)];
+                    Buffer.BlockCopy(buf, 0, bigger, 0, len);
+                    buf = bigger;
+                }
+                byte[] c = src.Read(ClusterOffset(lcn), ClusterSize);
+                Buffer.BlockCopy(c, 0, buf, len, ClusterSize);
+                len += ClusterSize;
+                lcn++;
+                long end = cv.End(buf, len, ClusterSize);
+                if (end != 0) return end;
+            }
+            return 0;
+        }
+    }
+
+    class Ntfs : Volume
     {
         public const long RootRecord = 5;
-        readonly IRawSource src;
-        public int BytesPerSector, ClusterSize, RecordSize;
-        public long MftLcn, TotalClusters;
+        public int BytesPerSector, RecordSize;
+        public long MftLcn;
+
+        public override string FsName { get { return "NTFS"; } }
+        public override string ScanText { get { return "Reading the MFT"; } }
+        public override long ClusterOffset(long c) { return c * ClusterSize; }
+        public override string Describe()
+        {
+            return string.Format("NTFS volume: {0}-byte clusters, {1}-byte MFT records", ClusterSize, RecordSize);
+        }
 
         public Ntfs(IRawSource source)
         {
             src = source;
             byte[] b = src.Read(0, 512);
             if (Encoding.ASCII.GetString(b, 3, 8) != "NTFS    ")
-                throw new InvalidDataException("This is not an NTFS volume (FAT32, exFAT and others are not supported).");
+                throw new InvalidDataException("This is not an NTFS volume.");
             BytesPerSector = BitConverter.ToUInt16(b, 0x0B);
             int spc = b[0x0D];
             if (spc > 0x80) spc = 1 << (256 - spc);
@@ -189,6 +791,7 @@ namespace NtfsRecover
             ClusterSizeHint = ClusterSize;
             long totalSectors = BitConverter.ToInt64(b, 0x28);
             TotalClusters = totalSectors / spc;
+            TotalBytes = totalSectors * BytesPerSector + BytesPerSector;   // + the backup boot sector
             MftLcn = BitConverter.ToInt64(b, 0x30);
             sbyte c = (sbyte)b[0x40];
             RecordSize = c > 0 ? c * ClusterSize : 1 << (-c);
@@ -365,7 +968,7 @@ namespace NtfsRecover
             long totalRecords = mft.DataSize / RecordSize;
             long recNo = 0;
             byte[] carry = new byte[0];
-            const int Chunk = 1 << 20;
+            const int Chunk = 4 << 20;   // fewer, larger reads
             foreach (Run run in mft.Runs)
             {
                 if (recNo >= totalRecords) break;
@@ -392,7 +995,7 @@ namespace NtfsRecover
                         }
                         pos += RecordSize;
                         recNo++;
-                        if ((recNo & 0xFFFF) == 0 && progress != null) progress(recNo, totalRecords);
+                        if ((recNo & 0xFFF) == 0 && progress != null) progress(recNo, totalRecords);
                     }
                     int left = data.Length - pos;
                     carry = new byte[left];
@@ -402,48 +1005,6 @@ namespace NtfsRecover
             if (progress != null) progress(recNo, totalRecords);
         }
 
-        // Writes the content to output. Returns whether any non-zero byte was seen.
-        // SSDs often return zeros for TRIMmed clusters, so this tells "already erased" apart.
-        public bool ExtractTo(Rec rec, Stream output, out string problem)
-        {
-            problem = null;
-            if (rec.Resident)
-            {
-                output.Write(rec.ResidentData, 0, rec.ResidentData.Length);
-                return !AllZero(rec.ResidentData, rec.ResidentData.Length);
-            }
-            bool nonZero = false;
-            long remaining = rec.DataSize;
-            const int Chunk = 1 << 20;
-            foreach (Run run in rec.Runs)
-            {
-                if (remaining <= 0) break;
-                long runBytes = Math.Min(run.Length * ClusterSize, remaining);
-                if (run.Lcn >= 0 && (run.Lcn + run.Length) > TotalClusters)
-                {
-                    problem = "cluster location is outside the volume (damaged record)";
-                    return nonZero;
-                }
-                if (run.Lcn == -2) problem = (rec.LostClusters * ClusterSize) + " bytes could not be located and were filled with zeros";
-                for (long done = 0; done < runBytes; )
-                {
-                    int n = (int)Math.Min(Chunk, runBytes - done);
-                    byte[] buf = run.Lcn < 0 ? new byte[n] : src.Read(run.Lcn * ClusterSize + done, n);
-                    if (!nonZero && run.Lcn >= 0 && !AllZero(buf, n)) nonZero = true;
-                    output.Write(buf, 0, n);
-                    done += n;
-                }
-                remaining -= runBytes;
-            }
-            if (remaining > 0) problem = remaining + " bytes could not be filled (location data missing)";
-            return nonZero;
-        }
-
-        static bool AllZero(byte[] b, int n)
-        {
-            for (int i = 0; i < n; i++) if (b[i] != 0) return false;
-            return true;
-        }
 
         // ---- Fragmented files -------------------------------------------
         // Joins the $DATA pieces from the base record and its extension records, in VCN order.
@@ -492,15 +1053,44 @@ namespace NtfsRecover
         // MergeSegments is static, so the cluster size is shared through this field.
         public static long ClusterSizeHint = 4096;
 
-        // ---- Cluster bitmap ---------------------------------------------
-        // $Bitmap (record 6) has one bit per cluster: 1 = in use. It tells whether the
-        // clusters of a deleted file have been taken by another file since, and which
-        // clusters are free for carving.
+        // Every deleted file in the MFT, with its path rebuilt from the parent folder records.
+        public override List<Rec> ScanDeleted(Action<long, long> progress)
+        {
+            var dirs = new Dictionary<long, DirInfo>();
+            var found = new List<Rec>();
+            var extByBase = new Dictionary<long, List<Rec>>();
+            ScanMft(rec =>
+            {
+                if (rec.IsExtension)
+                {
+                    // Keep the $DATA pieces of freed extension records for fragmented deleted files
+                    if (!rec.InUse && rec.Segs != null)
+                    {
+                        List<Rec> l;
+                        if (!extByBase.TryGetValue(rec.BaseNo, out l)) extByBase[rec.BaseNo] = l = new List<Rec>();
+                        l.Add(rec);
+                    }
+                    return;
+                }
+                if (rec.Name == null) return;
+                if (rec.IsDir)
+                {
+                    dirs[rec.No] = new DirInfo { Name = rec.Name, ParentNo = rec.ParentNo, ParentSeq = rec.ParentSeq, Seq = rec.Seq, InUse = rec.InUse };
+                    return;
+                }
+                if (!rec.InUse) found.Add(rec);
+            }, progress);
+            foreach (Rec r in found)
+            {
+                Program.BuildPath(r, dirs);
+                List<Rec> pieces;
+                extByBase.TryGetValue(r.No, out pieces);
+                if (r.HasAttrList || pieces != null) MergeSegments(r, pieces);
+            }
+            return found;
+        }
 
-        byte[] bitmap;
-        public bool HasBitmap { get { return bitmap != null; } }
-
-        public void LoadBitmap()
+        public override void LoadBitmap()
         {
             byte[] raw = src.Read(MftLcn * ClusterSize + 6 * (long)RecordSize, RecordSize);
             if (!ApplyFixup(raw, 0, RecordSize)) return;
@@ -513,226 +1103,19 @@ namespace NtfsRecover
                 if (problem == null) bitmap = ms.ToArray();
             }
         }
+    }
 
-        public bool InUse(long lcn)
-        {
-            if (bitmap == null || lcn < 0) return false;
-            long i = lcn >> 3;
-            return i >= bitmap.Length || (bitmap[i] & (1 << (int)(lcn & 7))) != 0;
-        }
-
-        // Percent of the file's clusters now used by something else, or -1 when unknown.
-        public int OverwrittenPercent(Rec r)
-        {
-            if (bitmap == null || r.Runs == null) return -1;
-            long total = 0, used = 0;
-            foreach (Run run in r.Runs)
-            {
-                if (run.Lcn < 0) continue;
-                for (long k = 0; k < run.Length; k++)
-                {
-                    total++;
-                    if (InUse(run.Lcn + k)) used++;
-                }
-            }
-            return total == 0 ? -1 : (int)(used * 100 / total);
-        }
-
-        // ---- Carving ----------------------------------------------------
-        // When no record is left, free clusters are scanned for known file headers, and each
-        // format is followed to its end marker. Only files stored in one piece come back whole,
-        // and the original names are not known.
-
-        class Carver
-        {
-            public string Ext;
-            public byte[] Sig;
-            public Func<byte[], int, int, long> End;   // (buffer, length, cluster size) -> length, 0 = need more, -1 = not this format
-        }
-
-        static readonly Carver[] Carvers =
-        {
-            new Carver { Ext = "jpg", Sig = new byte[] { 0xFF, 0xD8, 0xFF }, End = JpegEnd },
-            new Carver { Ext = "png", Sig = new byte[] { 0x89, (byte)'P', (byte)'N', (byte)'G', 0x0D, 0x0A, 0x1A, 0x0A }, End = PngEnd },
-            new Carver { Ext = "pdf", Sig = Encoding.ASCII.GetBytes("%PDF-"), End = PdfEnd },
-            new Carver { Ext = "zip", Sig = new byte[] { (byte)'P', (byte)'K', 3, 4 }, End = ZipEnd },
-        };
-
-        static int BE16(byte[] b, int p) { return (b[p] << 8) | b[p + 1]; }
-        static long BE32(byte[] b, int p) { return ((long)b[p] << 24) | ((long)b[p + 1] << 16) | ((long)b[p + 2] << 8) | b[p + 3]; }
-
-        static long JpegEnd(byte[] b, int n, int cs)
-        {
-            int p = 2;
-            while (true)
-            {
-                if (p + 4 > n) return 0;
-                if (b[p] != 0xFF) return -1;
-                while (p < n && b[p] == 0xFF) p++;
-                if (p + 3 > n) return 0;
-                byte m = b[p]; p++;
-                if (m == 0xD9) return p;
-                if ((m >= 0xD0 && m <= 0xD7) || m == 0x01) continue;
-                int len = BE16(b, p);
-                if (len < 2) return -1;
-                p += len;
-                if (m == 0xDA)
-                {
-                    while (true)
-                    {
-                        if (p + 2 > n) return 0;
-                        if (b[p] == 0xFF)
-                        {
-                            byte nb = b[p + 1];
-                            if (nb == 0x00 || (nb >= 0xD0 && nb <= 0xD7)) { p += 2; continue; }
-                            if (nb == 0xFF) { p++; continue; }
-                            break;
-                        }
-                        p++;
-                    }
-                }
-            }
-        }
-
-        static long PngEnd(byte[] b, int n, int cs)
-        {
-            long p = 8;
-            while (true)
-            {
-                if (p + 12 > n) return 0;
-                long len = BE32(b, (int)p);
-                if (len > 0x7FFFFFFF) return -1;
-                for (int i = 4; i < 8; i++)
-                {
-                    byte c = b[p + i];
-                    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) return -1;
-                }
-                bool iend = b[p + 4] == 'I' && b[p + 5] == 'E' && b[p + 6] == 'N' && b[p + 7] == 'D';
-                p += 12 + len;
-                if (iend) return p <= n ? p : 0;
-            }
-        }
-
-        static long PdfEnd(byte[] b, int n, int cs)
-        {
-            for (int p = 5; p + 5 <= n; p++)
-            {
-                if (b[p] != '%' || b[p + 1] != '%' || b[p + 2] != 'E' || b[p + 3] != 'O' || b[p + 4] != 'F') continue;
-                int e = p + 5;
-                while (e < n && (b[e] == '\r' || b[e] == '\n')) e++;
-                // An incrementally saved PDF has several %%EOF marks; the real end is followed
-                // by zeros up to the end of the cluster.
-                long clusterEnd = ((long)e + cs - 1) / cs * cs;
-                if (clusterEnd > n) return 0;
-                bool zeros = true;
-                for (long k = e; k < clusterEnd; k++) if (b[k] != 0) { zeros = false; break; }
-                if (zeros) return e;
-            }
-            return 0;
-        }
-
-        static long ZipEnd(byte[] b, int n, int cs)
-        {
-            for (int p = 4; p + 22 <= n; p++)
-            {
-                if (b[p] != 'P' || b[p + 1] != 'K' || b[p + 2] != 5 || b[p + 3] != 6) continue;
-                long cdSize = BitConverter.ToUInt32(b, p + 12), cdOff = BitConverter.ToUInt32(b, p + 16);
-                int clen = BitConverter.ToUInt16(b, p + 20);
-                if (cdOff + cdSize != p) continue;
-                if (p + 22 + clen > n) return 0;
-                return p + 22 + clen;
-            }
-            return 0;
-        }
-
-        // Office files are ZIP archives; name them by what is inside.
-        static string ZipKind(byte[] b, long n)
-        {
-            string head = Encoding.ASCII.GetString(b, 0, (int)Math.Min(n, 1 << 16));
-            if (head.IndexOf("[Content_Types].xml", StringComparison.Ordinal) < 0) return "zip";
-            if (head.IndexOf("word/", StringComparison.Ordinal) >= 0) return "docx";
-            if (head.IndexOf("xl/", StringComparison.Ordinal) >= 0) return "xlsx";
-            if (head.IndexOf("ppt/", StringComparison.Ordinal) >= 0) return "pptx";
-            return "zip";
-        }
-
-        static bool StartsWith(byte[] b, int off, byte[] sig)
-        {
-            if (off + sig.Length > b.Length) return false;
-            for (int i = 0; i < sig.Length; i++) if (b[off + i] != sig[i]) return false;
-            return true;
-        }
-
-        // Scans free clusters and writes every file found to outDir. Returns the number of files.
-        public int Carve(string outDir, long maxSize, Action<long, string, long, string> onFile, Action<long, long> progress)
-        {
-            if (bitmap == null) throw new InvalidDataException("Could not read the cluster bitmap ($Bitmap), so free space is unknown.");
-            const int ChunkClusters = 256;
-            int found = 0;
-            long lcn = 0, nextReport = 0;
-            while (lcn < TotalClusters)
-            {
-                if (progress != null && lcn >= nextReport) { progress(lcn, TotalClusters); nextReport = lcn + (TotalClusters / 200 + 1); }
-                if (InUse(lcn)) { lcn++; continue; }
-                long runEnd = lcn;
-                while (runEnd < TotalClusters && runEnd - lcn < ChunkClusters && !InUse(runEnd)) runEnd++;
-                byte[] chunk = src.Read(lcn * ClusterSize, (int)((runEnd - lcn) * ClusterSize));
-                long next = runEnd;
-                for (long k = 0; k < runEnd - lcn; k++)
-                {
-                    int off = (int)(k * ClusterSize);
-                    Carver cv = null;
-                    foreach (Carver c in Carvers) if (StartsWith(chunk, off, c.Sig)) { cv = c; break; }
-                    if (cv == null) continue;
-
-                    long start = lcn + k;
-                    byte[] buf;
-                    long end = FollowFile(start, cv, maxSize, out buf);
-                    if (end <= 0) continue;
-
-                    string ext = cv.Ext == "zip" ? ZipKind(buf, end) : cv.Ext;
-                    string dest = Path.Combine(outDir, "carved_" + start + "." + ext);
-                    using (var fs = new FileStream(dest, FileMode.Create, FileAccess.Write)) fs.Write(buf, 0, (int)end);
-                    found++;
-                    if (onFile != null) onFile(start, ext, end, Path.GetFileName(dest));
-                    next = start + (end + ClusterSize - 1) / ClusterSize;
-                    break;
-                }
-                lcn = Math.Max(next, lcn + 1);
-            }
-            if (progress != null) progress(TotalClusters, TotalClusters);
-            return found;
-        }
-
-        // Reads free clusters from start onward until the format's end marker is found.
-        long FollowFile(long start, Carver cv, long maxSize, out byte[] buf)
-        {
-            buf = new byte[Math.Min(maxSize, 1L << 20)];
-            int len = 0;
-            long lcn = start;
-            while (len + ClusterSize <= maxSize)
-            {
-                if (lcn != start && (lcn >= TotalClusters || InUse(lcn))) return 0;   // free space ends
-                if (len + ClusterSize > buf.Length)
-                {
-                    byte[] bigger = new byte[Math.Min(maxSize, (long)buf.Length * 2)];
-                    Buffer.BlockCopy(buf, 0, bigger, 0, len);
-                    buf = bigger;
-                }
-                byte[] c = src.Read(lcn * ClusterSize, ClusterSize);
-                Buffer.BlockCopy(c, 0, buf, len, ClusterSize);
-                len += ClusterSize;
-                lcn++;
-                long end = cv.End(buf, len, ClusterSize);
-                if (end != 0) return end;
-            }
-            return 0;
-        }
+    class RecoverResult
+    {
+        public Rec Rec;
+        public string Dest;   // null when nothing was saved
+        public int Code;      // 2 = ok, 1 = saved with a problem, 0 = skipped, -1 = error
+        public string Note;
     }
 
     static class Program
     {
-        const string Version = "1.4.0";
+        internal const string Version = "1.0.0";
 
         // ---- Colors -----------------------------------------------------
         // Consoles on Windows 10 and later understand ANSI color codes once VT mode is on.
@@ -800,10 +1183,10 @@ namespace NtfsRecover
 
         static readonly string[] Logo =
         {
-            "   _  ____  ___    ___                          ",
-            "  / |/ / /_/ _/__ / _ \\___ _______ _  _____ ____",
-            " /    / __/ _(_-</ , _/ -_) __/ _ \\ |/ / -_) __/",
-            "/_/|_/\\__/_//___/_/|_|\\__/\\__/\\___/___/\\__/_/   ",
+            "   _  ___________________                          ",
+            "  / |/ /_  __/ __/ __/ _ \\___ _______ _  _____ ____",
+            " /    / / / / _/_\\ \\/ , _/ -_) __/ _ \\ |/ / -_) __/",
+            "/_/|_/ /_/ /_/ /___/_/|_|\\__/\\__/\\___/___/\\__/_/   ",
         };
 
         const int KeyWidth = 8, ValueWidth = 39;
@@ -814,7 +1197,7 @@ namespace NtfsRecover
                 value + new string(' ', Math.Max(0, ValueWidth - visibleLen)) + C(" │", Dim));
         }
 
-        static bool IsAdmin()
+        internal static bool IsAdmin()
         {
             try
             {
@@ -828,7 +1211,7 @@ namespace NtfsRecover
         {
             if (Console.IsOutputRedirected)
             {
-                Console.WriteLine("NtfsRecover v" + Version + " - Made by Jyle2.kr - (c) 2026 Jylees");
+                Console.WriteLine("NTFSRecover v" + Version + "  by Jyle2.kr  (github.com/lwd20)  (c) 2026 Jylees");
                 Console.WriteLine();
                 return;
             }
@@ -841,7 +1224,8 @@ namespace NtfsRecover
             foreach (string l in Logo) Console.WriteLine(C(l, Cyan));
             Console.WriteLine(C("┌" + line1 + "┬" + line2 + "┐", Dim));
             TableRow("version", C(Version, Bold), Version.Length);
-            TableRow("author", C("Jyle2.kr", Bold), 8);
+            TableRow("author", C(C("Jyle2.kr", Bold), Yellow), 8);
+            TableRow("github", C("github.com/lwd20", Cyan), 16);
             TableRow("status", (admin ? C("[+]", Green) : C("[!]", Yellow)) + " " + statusText, 4 + statusText.Length);
             Console.WriteLine(C("└" + line1 + "┴" + line2 + "┘", Dim));
             Console.WriteLine();
@@ -879,13 +1263,13 @@ namespace NtfsRecover
         static void ShortUsage()
         {
             Console.WriteLine(C("Usage:", Bold));
-            Console.WriteLine("  NtfsRecover " + C("<deleted file path>", Cyan) + "   find it and recover it");
-            Console.WriteLine("  NtfsRecover " + C("<folder path>", Cyan) + "         recover everything deleted under it");
-            Console.WriteLine("  NtfsRecover " + C("<drive>", Cyan) + "               list deleted files and pick by number");
-            Console.WriteLine("  NtfsRecover " + C("<drive> --carve", Cyan) + "       deep scan free space for photos and documents");
+            Console.WriteLine("  NTFSRecover " + C("<deleted file path>", Cyan) + "   find it and recover it");
+            Console.WriteLine("  NTFSRecover " + C("<folder path>", Cyan) + "         recover everything deleted under it");
+            Console.WriteLine("  NTFSRecover " + C("<drive>", Cyan) + "               list deleted files and pick by number");
+            Console.WriteLine("  NTFSRecover " + C("<drive> --carve", Cyan) + "       deep scan free space for photos and documents");
             Console.WriteLine();
-            Console.WriteLine(C("Example:", Bold) + "  NtfsRecover C:\\Users\\me\\Desktop\\report.docx");
-            Console.WriteLine(C("Help:", Bold) + "     NtfsRecover --help");
+            Console.WriteLine(C("Example:", Bold) + "  NTFSRecover C:\\Users\\me\\Desktop\\report.docx");
+            Console.WriteLine(C("Help:", Bold) + "     NTFSRecover --help");
             Console.WriteLine(C("Run it from an administrator command prompt to read a drive.", Dim));
         }
 
@@ -919,12 +1303,16 @@ Options (all optional):
   --name <text>        Only files whose name contains this text, e.g. --name .jpg
   --out <folder>       Save to this folder instead of the automatic location
   --all                Recover every match without asking
-  --recover <n,...>    Recover these MFT numbers without asking
+  --recover <n,...>    Recover these numbers (MFT or ID column) without asking
   --limit <n>          Max rows in the list (default 200, 0 = all)
   --path <path>        For an image file: the path inside it, e.g. --path \Users\me\a.txt
   --carve              Deep scan: find JPG, PNG, PDF, ZIP and Office files in free space
                        (for files deleted long ago; names are not recovered)
   --shadow             Look only in Windows previous versions (shadow copies)
+  --days <n>           Only files changed in the last n days
+  --type <kind>        Only photos, videos, audio, documents or archives
+  --save-image <file>  Copy the whole drive into an image file (on another drive) and stop.
+                       Recover from the copy later, so nothing more is lost meanwhile.
   --allow-same-drive   Save to the source drive without asking (for scripts)
 
 Examples:
@@ -949,6 +1337,8 @@ Examples:
             int limit = 200;
             bool all = false, allowSame = false, carve = false, shadowOnly = false;
             string imagePath = null;   // path inside an image file, e.g. \Users\me\file.txt
+            int days = -1;
+            string typeFilter = null, saveImage = null;
             var wanted = new HashSet<long>();
             for (int i = 1; i < args.Length; i++)
             {
@@ -966,12 +1356,15 @@ Examples:
                 else if (a == "--path") imagePath = next();
                 else if (a == "--carve") carve = true;
                 else if (a == "--shadow") shadowOnly = true;
+                else if (a == "--days") days = ParseInt(next(), "--days");
+                else if (a == "--type") { typeFilter = next().ToLowerInvariant(); if (!Kinds.ContainsKey(typeFilter)) throw new ArgumentException("--type must be one of: " + string.Join(", ", new List<string>(Kinds.Keys).ToArray())); }
+                else if (a == "--save-image") saveImage = next();
                 else if (a == "--recover")
                 {
                     foreach (string s in next().Split(','))
                         if (s.Trim().Length > 0) wanted.Add(ParseInt(s.Trim(), "--recover"));
                 }
-                else throw new ArgumentException("Unknown option: " + args[i] + "  (see NtfsRecover --help)");
+                else throw new ArgumentException("Unknown option: " + args[i] + "  (see NTFSRecover --help)");
             }
 
             // What was given: a drive, a path on a drive, or an image file
@@ -983,7 +1376,7 @@ Examples:
             {
                 drive = char.ToUpperInvariant(source[0]);
             }
-            else if (driveForm && !(File.Exists(source) && LooksLikeNtfsImage(source)))
+            else if (driveForm && !(File.Exists(source) && LooksLikeVolumeImage(source)))
             {
                 drive = char.ToUpperInvariant(source[0]);
                 pathIsLiveDir = Directory.Exists(source);
@@ -1010,73 +1403,45 @@ Examples:
             if (shadowOnly)
             {
                 if (drive == '\0' || pathFilter == null)
-                    throw new ArgumentException("--shadow needs the path of a file or folder, e.g. NtfsRecover C:\\Users\\me\\file.txt --shadow");
+                    throw new ArgumentException("--shadow needs the path of a file or folder, e.g. NTFSRecover C:\\Users\\me\\file.txt --shadow");
                 int sr = RecoverFromShadows(drive, pathFilter, outArg, allowSame);
                 if (sr < 0) { Console.WriteLine(); Warn("Nothing was found in the previous versions."); return 2; }
                 return sr;
             }
             if (carve && pathFilter != null)
-                throw new ArgumentException("--carve scans a whole drive, so give only the drive, e.g. NtfsRecover C: --carve");
+                throw new ArgumentException("--carve scans a whole drive, so give only the drive, e.g. NTFSRecover C: --carve");
 
             IRawSource src = drive != '\0' ? (IRawSource)new VolumeSource(drive) : new ImageSource(source);
             using (src)
             {
-                var ntfs = new Ntfs(src);
+                Volume ntfs = Volume.Open(src);
                 current = ntfs;
-                Info(string.Format("NTFS volume: {0}-byte clusters, {1}-byte MFT records", ntfs.ClusterSize, ntfs.RecordSize));
+                Info(ntfs.Describe());
                 try { ntfs.LoadBitmap(); } catch { }
                 if (carve) return CarveFreeSpace(ntfs, drive, outArg, allowSame);
+                if (saveImage != null) return SaveImage(ntfs, drive, saveImage);
                 if (pathFilter != null) Info("Looking for: " + C(Disp(drive, pathFilter), Bold));
-                Info("Reading the MFT (a large drive can take a few minutes)...");
+                Info(ntfs.ScanText + " (a large drive can take a few minutes)...");
 
-                var dirs = new Dictionary<long, DirInfo>();
-                var found = new List<Rec>();
                 string filter = nameFilter == null ? null : nameFilter.ToLowerInvariant();
                 int lastPct = -1;
 
-                var extByBase = new Dictionary<long, List<Rec>>();
-                ntfs.ScanMft(rec =>
-                {
-                    if (rec.IsExtension)
-                    {
-                        // Keep the $DATA pieces of freed extension records for fragmented deleted files
-                        if (!rec.InUse && rec.Segs != null)
-                        {
-                            List<Rec> l;
-                            if (!extByBase.TryGetValue(rec.BaseNo, out l)) extByBase[rec.BaseNo] = l = new List<Rec>();
-                            l.Add(rec);
-                        }
-                        return;
-                    }
-                    if (rec.Name == null) return;
-                    if (rec.IsDir)
-                    {
-                        dirs[rec.No] = new DirInfo { Name = rec.Name, ParentNo = rec.ParentNo, ParentSeq = rec.ParentSeq, Seq = rec.Seq, InUse = rec.InUse };
-                        return;
-                    }
-                    if (rec.InUse) return;
-                    if (filter != null && rec.Name.ToLowerInvariant().IndexOf(filter, StringComparison.Ordinal) < 0) return;
-                    if (wanted.Count > 0 && !wanted.Contains(rec.No)) return;
-                    found.Add(rec);
-                },
-                (doneRecs, total) =>
+                List<Rec> found = ntfs.ScanDeleted((doneRecs, total) =>
                 {
                     int pct = total == 0 ? 100 : (int)(doneRecs * 100 / total);
                     if (pct / 10 != lastPct / 10 && !Console.IsErrorRedirected)
                     {
-                        Console.Error.Write("\r    {0,3}%  ({1:N0} / {2:N0} records)", pct, doneRecs, total);
+                        Console.Error.Write("\r    {0,3}%", pct);
                         lastPct = pct;
                     }
                 });
                 if (!Console.IsErrorRedirected) Console.Error.WriteLine();
 
-                foreach (Rec r in found)
-                {
-                    BuildPath(r, dirs);
-                    List<Rec> pieces;
-                    extByBase.TryGetValue(r.No, out pieces);
-                    if (r.HasAttrList || pieces != null) Ntfs.MergeSegments(r, pieces);
-                }
+                found = found.FindAll(r =>
+                    (filter == null || r.Name.ToLowerInvariant().IndexOf(filter, StringComparison.Ordinal) >= 0) &&
+                    (wanted.Count == 0 || wanted.Contains(r.No)) &&
+                    (days < 0 || (r.Modified.HasValue && r.Modified.Value >= DateTime.Now.AddDays(-days))) &&
+                    (typeFilter == null || KindOf(r.Name) == typeFilter));
                 found.Sort((a, b) => Nullable.Compare(b.Modified, a.Modified));
 
                 // Decide what to recover
@@ -1139,14 +1504,14 @@ Examples:
                     targets = found;
                     foreach (long n in wanted)
                         if (!found.Exists(t => t.No == n))
-                            Warn("MFT #" + n + ": no deleted file record (its slot may already be reused).");
+                            Warn(IdLabel + " #" + n + ": no deleted file record (its slot may already be reused).");
                 }
                 else
                 {
                     PrintList(found, limit);
                     if (!Interactive)
                     {
-                        Console.WriteLine(C("To recover, add  --all  or  --recover <MFT number>", Dim));
+                        Console.WriteLine(C("To recover, add  --all  or  --recover <" + IdLabel + " number>", Dim));
                         return 0;
                     }
                     targets = PickFromList(found, limit);
@@ -1168,6 +1533,7 @@ Examples:
 
                 // Recover
                 var saved = new List<KeyValuePair<Rec, string>>();
+                var results = new List<RecoverResult>();
                 foreach (Rec r in targets)
                 {
                     string dest;
@@ -1186,15 +1552,17 @@ Examples:
                     string note;
                     int result = Recover(ntfs, r, dest, out note);
                     string shown = mode == Mode.Folder ? dest.Substring(baseDir.Length + 1) : Path.GetFileName(dest);
-                    if (result == 2) Good(string.Format("MFT {0}  {1}  ->  {2}", C(r.No.ToString(), Cyan), r.Path, C(shown, Green)));
-                    else if (result == 1) Warn(string.Format("MFT {0}  {1}  ->  {2}  ({3})", C(r.No.ToString(), Cyan), r.Path, shown, note));
-                    else Warn(string.Format("MFT {0}  {1}  skipped: {2}", C(r.No.ToString(), Cyan), r.Path, note));
+                    if (result == 2) Good(string.Format(IdLabel + " {0}  {1}  ->  {2}", C(r.No.ToString(), Cyan), r.Path, C(shown, Green)));
+                    else if (result == 1) Warn(string.Format(IdLabel + " {0}  {1}  ->  {2}  ({3})", C(r.No.ToString(), Cyan), r.Path, shown, note));
+                    else Warn(string.Format(IdLabel + " {0}  {1}  skipped: {2}", C(r.No.ToString(), Cyan), r.Path, note));
                     if (result > 0) saved.Add(new KeyValuePair<Rec, string>(r, dest));
+                    results.Add(new RecoverResult { Rec = r, Dest = result > 0 ? dest : null, Code = result, Note = note });
                 }
 
                 Console.WriteLine();
                 Console.WriteLine(C(string.Format("Saved {0} of {1} to: ", saved.Count, targets.Count), Bold) + baseDir);
                 Console.WriteLine(C("* Open the files to check them: other data may have overwritten parts.", Dim));
+                try { Console.WriteLine(C("* Report: " + WriteReport(baseDir, results), Dim)); } catch { }
                 if (saved.Count == 0) return 2;
 
                 // Offer to put files back (only for a real drive and a path the user named)
@@ -1228,16 +1596,16 @@ Examples:
         }
 
         // A path that exists and starts with an NTFS boot sector is an image file, not a file to look for.
-        static bool LooksLikeNtfsImage(string path)
+        internal static bool LooksLikeVolumeImage(string path)
         {
             try
             {
                 using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 {
                     if (fs.Length < 512) return false;
-                    byte[] b = new byte[11];
-                    fs.Read(b, 0, 11);
-                    return Encoding.ASCII.GetString(b, 3, 8) == "NTFS    ";
+                    byte[] b = new byte[512];
+                    fs.Read(b, 0, 512);
+                    return Volume.LooksLikeVolume(b);
                 }
             }
             catch { return false; }
@@ -1245,9 +1613,11 @@ Examples:
 
         // ---- List and selection -----------------------------------------
 
-        static Ntfs current;   // the open volume, for the overwrite check in the list
+        internal static Volume current;   // the open volume, for the overwrite check in the list
+        internal static bool ProbeZeros = true;   // the GUI checks lazily instead
+        static string IdLabel { get { return current is Ntfs ? "MFT" : "ID"; } }
 
-        static string Chance(Rec r)
+        internal static string Chance(Rec r)
         {
             if (r.Encrypted) return "Encrypted";
             if (r.Compressed) return "Compressed";
@@ -1255,6 +1625,7 @@ Examples:
             if (r.DataSize == 0) return "Empty file";
             if (r.Resident) return "High (in MFT)";
             if (r.LostClusters > 0) return "Partial";
+            if (ProbeZeros && current != null && current.FirstClusterZero(r)) return "Zeroed";
             int pct = current == null ? -1 : current.OverwrittenPercent(r);
             if (pct < 0) return "Check after";
             if (pct == 0) return "High";
@@ -1272,7 +1643,7 @@ Examples:
         static void PrintList(List<Rec> found, int limit)
         {
             Console.WriteLine();
-            Console.WriteLine(C(string.Format("{0,4}  {1,-10} {2,14}  {3,-16}  {4,-16} {5}", "#", "MFT", "Size", "Modified", "Chance", "Path"), Bold));
+            Console.WriteLine(C(string.Format("{0,4}  {1,-10} {2,14}  {3,-16}  {4,-16} {5}", "#", IdLabel, "Size", "Modified", "Chance", "Path"), Bold));
             int shown = 0;
             foreach (Rec r in found)
             {
@@ -1290,7 +1661,7 @@ Examples:
             Console.Write(C(string.Format("{0} deleted file(s)", found.Count), Bold));
             if (limit > 0 && found.Count > limit) Console.Write(C(string.Format(" (first {0} shown, --limit 0 shows all)", limit), Dim));
             Console.WriteLine();
-            Console.WriteLine(C("\"Chance\": High = its clusters are still free. Overwritten N% = that share is now used by other files.", Dim));
+            Console.WriteLine(C("\"Chance\": High = its clusters are still free. Overwritten N% = that share is now used by other files. Zeroed = already wiped (SSD TRIM).", Dim));
         }
 
         // Reads "1,3,5-8", "a" (all shown) or an empty line (cancel).
@@ -1330,8 +1701,8 @@ Examples:
             Console.WriteLine("    - It is still in the Recycle Bin (deleted with the Delete key). Restore it from there.");
             Console.WriteLine("    - Its MFT record has already been reused by a new file.");
             if (!filtered)
-                Console.WriteLine("    - The path is a little different. Search by name:  NtfsRecover C: --name <part of the name>");
-            Console.WriteLine("    - For photos, PDF, ZIP or Office files deleted long ago, try a deep scan:  NtfsRecover C: --carve");
+                Console.WriteLine("    - The path is a little different. Search by name:  NTFSRecover C: --name <part of the name>");
+            Console.WriteLine("    - For photos, PDF, ZIP or Office files deleted long ago, try a deep scan:  NTFSRecover C: --carve");
         }
 
         // ---- Output location --------------------------------------------
@@ -1346,7 +1717,7 @@ Examples:
             }
 
             // An image file can be recovered next to where the tool runs.
-            if (drive == '\0') return Path.Combine(Environment.CurrentDirectory, "NtfsRecover-recovered");
+            if (drive == '\0') return Path.Combine(Environment.CurrentDirectory, "NTFSRecover-recovered");
 
             // Pick the other drive with the most free space that fits everything.
             DriveInfo best = null;
@@ -1361,12 +1732,12 @@ Examples:
                 }
                 catch { }
             }
-            if (best != null) return Path.Combine(best.RootDirectory.FullName, "NtfsRecover-recovered");
+            if (best != null) return Path.Combine(best.RootDirectory.FullName, "NTFSRecover-recovered");
 
             Console.WriteLine();
             Warn("No other drive with enough free space was found.");
             ConfirmSameDrive(drive, allowSame, null);
-            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "NtfsRecover-recovered");
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "NTFSRecover-recovered");
         }
 
         static bool SameDrive(string fullPath, char drive)
@@ -1390,13 +1761,13 @@ Examples:
 
         // ---- File names -------------------------------------------------
 
-        static string SafeName(string name)
+        internal static string SafeName(string name)
         {
             foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
             return name.Length == 0 ? "_" : name;
         }
 
-        static string SafeRelPath(string rel)
+        internal static string SafeRelPath(string rel)
         {
             string[] parts = rel.Split('\\');
             for (int i = 0; i < parts.Length; i++) parts[i] = SafeName(parts[i]);
@@ -1404,7 +1775,7 @@ Examples:
         }
 
         // report.docx -> report (2).docx when the name is taken
-        static string UniqueFile(string path)
+        internal static string UniqueFile(string path)
         {
             if (!File.Exists(path) && !Directory.Exists(path)) return path;
             string dir = Path.GetDirectoryName(path), stem = Path.GetFileNameWithoutExtension(path), ext = Path.GetExtension(path);
@@ -1415,7 +1786,7 @@ Examples:
             }
         }
 
-        static string UniqueDir(string path)
+        internal static string UniqueDir(string path)
         {
             if (!Directory.Exists(path) && !File.Exists(path)) return path;
             for (int n = 2; ; n++)
@@ -1427,7 +1798,7 @@ Examples:
 
         // ---- Recovery ---------------------------------------------------
 
-        static void BuildPath(Rec r, Dictionary<long, DirInfo> dirs)
+        internal static void BuildPath(Rec r, Dictionary<long, DirInfo> dirs)
         {
             var shown = new List<string> { r.Name };
             var clean = new List<string> { r.Name };
@@ -1458,7 +1829,7 @@ Examples:
         }
 
         // 2 = saved with content, 1 = saved with a problem, 0 = skipped
-        static int Recover(Ntfs ntfs, Rec r, string dest, out string note)
+        internal static int Recover(Volume ntfs, Rec r, string dest, out string note)
         {
             note = null;
             if (!r.HasData) { note = "no data location left in the record"; return 0; }
@@ -1473,7 +1844,131 @@ Examples:
             if (r.DataSize == 0) { note = "empty file"; return 1; }
             if (!nonZero) { note = "content is all zeros - likely erased by SSD TRIM or overwritten"; return 1; }
             if (problem != null) { note = "partial: " + problem; return 1; }
+            string bad = CheckFormat(dest);
+            if (bad != null) { note = bad; return 1; }
             return 2;
+        }
+
+
+        // ---- File kinds, format check, report, drive image ----------------
+
+        internal static readonly Dictionary<string, string[]> Kinds = new Dictionary<string, string[]>
+        {
+            { "photos", new[] { "jpg", "jpeg", "png", "gif", "bmp", "heic", "heif", "tif", "tiff", "webp", "cr2", "cr3", "nef", "arw", "dng", "orf", "raf", "rw2", "pef", "psd" } },
+            { "videos", new[] { "mp4", "mov", "avi", "mkv", "wmv", "m4v", "3gp", "mts", "m2ts", "webm", "flv" } },
+            { "audio", new[] { "mp3", "wav", "m4a", "aac", "flac", "ogg", "wma" } },
+            { "documents", new[] { "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "hwp", "hwpx", "txt", "rtf", "csv", "odt", "ods", "odp", "md" } },
+            { "archives", new[] { "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "iso" } },
+        };
+
+        internal static string KindOf(string name)
+        {
+            string ext = Path.GetExtension(name ?? "").TrimStart('.').ToLowerInvariant();
+            foreach (var kv in Kinds) if (Array.IndexOf(kv.Value, ext) >= 0) return kv.Key;
+            return "other";
+        }
+
+        static bool Has(byte[] b, int n, byte[] pat)
+        {
+            for (int i = 0; i + pat.Length <= n; i++)
+            {
+                int k = 0;
+                while (k < pat.Length && b[i + k] == pat[k]) k++;
+                if (k == pat.Length) return true;
+            }
+            return false;
+        }
+
+        // Checks that a recovered file starts (and, where the format says so, ends) the way its
+        // extension promises. A mismatch means other data has taken the space.
+        internal static string CheckFormat(string path)
+        {
+            string ext = Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
+            byte[] head = new byte[16], tail;
+            int hn, tn;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                hn = fs.Read(head, 0, 16);
+                int want = (int)Math.Min(fs.Length, 1 << 16);
+                tail = new byte[want];
+                fs.Seek(fs.Length - want, SeekOrigin.Begin);
+                tn = fs.Read(tail, 0, want);
+            }
+            Func<byte[], bool> starts = sig => { if (hn < sig.Length) return false; for (int i = 0; i < sig.Length; i++) if (head[i] != sig[i]) return false; return true; };
+            Func<string, bool> ends = s => Has(tail, tn, Encoding.ASCII.GetBytes(s));
+            string wrongStart = "the content doesn't look like a ." + ext + " file (the space may have been reused)";
+            string noEnd = "the end of the ." + ext + " file is missing (partly overwritten?)";
+            switch (ext)
+            {
+                case "jpg": case "jpeg":
+                    if (!starts(new byte[] { 0xFF, 0xD8, 0xFF })) return wrongStart;
+                    return Has(tail, tn, new byte[] { 0xFF, 0xD9 }) ? null : noEnd;
+                case "png":
+                    if (!starts(new byte[] { 0x89, 0x50, 0x4E, 0x47 })) return wrongStart;
+                    return ends("IEND") ? null : noEnd;
+                case "pdf":
+                    if (!starts(Encoding.ASCII.GetBytes("%PDF"))) return wrongStart;
+                    return ends("%%EOF") ? null : noEnd;
+                case "zip": case "docx": case "xlsx": case "pptx": case "hwpx": case "jar": case "apk":
+                    if (!starts(new byte[] { 0x50, 0x4B })) return wrongStart;
+                    return Has(tail, tn, new byte[] { 0x50, 0x4B, 5, 6 }) ? null : noEnd;
+                case "gif": return starts(Encoding.ASCII.GetBytes("GIF8")) ? null : wrongStart;
+                case "bmp": return starts(Encoding.ASCII.GetBytes("BM")) ? null : wrongStart;
+                case "mp4": case "mov": case "m4a": case "m4v": case "heic": case "3gp":
+                    return hn >= 8 && head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p' ? null : wrongStart;
+                case "mp3": return starts(Encoding.ASCII.GetBytes("ID3")) || (hn > 1 && head[0] == 0xFF && (head[1] & 0xE0) == 0xE0) ? null : wrongStart;
+                case "hwp": case "doc": case "xls": case "ppt": case "msg":
+                    return starts(new byte[] { 0xD0, 0xCF, 0x11, 0xE0 }) ? null : wrongStart;
+                case "exe": case "dll": return starts(Encoding.ASCII.GetBytes("MZ")) ? null : wrongStart;
+                case "7z": return starts(new byte[] { 0x37, 0x7A, 0xBC, 0xAF }) ? null : wrongStart;
+                case "rar": return starts(Encoding.ASCII.GetBytes("Rar!")) ? null : wrongStart;
+                default: return null;
+            }
+        }
+
+        static string Csv(string s)
+        {
+            s = s ?? "";
+            return s.IndexOfAny(new[] { ',', '"', '\n', '\r' }) >= 0 ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
+        }
+
+        // Writes a CSV list of what was recovered (opens in Excel). Returns its path.
+        internal static string WriteReport(string dir, List<RecoverResult> results)
+        {
+            string path = UniqueFile(Path.Combine(dir, "NTFSRecover-report-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".csv"));
+            var sb = new StringBuilder("Status,Name,Original path,Saved to,Size,Modified,Note\r\n");
+            foreach (RecoverResult r in results)
+            {
+                string status = r.Code == 2 ? "Recovered" : r.Code == 1 ? "Recovered with problems" : r.Code == 0 ? "Skipped" : "Failed";
+                sb.Append(Csv(status)).Append(',').Append(Csv(r.Rec.Name)).Append(',').Append(Csv(r.Rec.Path)).Append(',')
+                  .Append(Csv(r.Dest)).Append(',').Append(r.Rec.DataSize).Append(',')
+                  .Append(r.Rec.Modified.HasValue ? r.Rec.Modified.Value.ToString("yyyy-MM-dd HH:mm:ss") : "").Append(',')
+                  .Append(Csv(r.Note)).Append("\r\n");
+            }
+            File.WriteAllText(path, sb.ToString(), new UTF8Encoding(true));
+            return path;
+        }
+
+        static int SaveImage(Volume vol, char drive, string file)
+        {
+            string full = Path.GetFullPath(file);
+            if (drive != '\0' && SameDrive(full, drive))
+                throw new ArgumentException("Save the image to a different drive than " + drive + ":, or it overwrites what you want to recover.");
+            if (File.Exists(full)) throw new ArgumentException("This file already exists: " + full);
+            Directory.CreateDirectory(Path.GetDirectoryName(full));
+            DriveInfo di = new DriveInfo(Path.GetPathRoot(full));
+            if (di.IsReady && di.AvailableFreeSpace < vol.TotalBytes)
+                throw new IOException(string.Format("Not enough space: the image needs {0:N0} MB, {1} has {2:N0} MB free.", vol.TotalBytes >> 20, di.Name, di.AvailableFreeSpace >> 20));
+            Info(string.Format("Copying the whole {0} volume ({1:N0} MB) to {2}", vol.FsName, vol.TotalBytes >> 20, full));
+            int last = -1;
+            vol.SaveImage(full, (done, total) =>
+            {
+                int pct = (int)(done * 100 / Math.Max(1, total));
+                if (pct != last && !Console.IsErrorRedirected) { Console.Error.Write("\r    {0,3}%", pct); last = pct; }
+            });
+            if (!Console.IsErrorRedirected) Console.Error.WriteLine();
+            Good("Image saved. Recover from it with:  NTFSRecover \"" + full + "\"");
+            return 0;
         }
 
         // Copies recovered files to their original paths. Existing files are never replaced.
@@ -1508,7 +2003,7 @@ Examples:
 
         // ---- Deep scan (carving) ----------------------------------------
 
-        static int CarveFreeSpace(Ntfs ntfs, char drive, string outArg, bool allowSame)
+        static int CarveFreeSpace(Volume ntfs, char drive, string outArg, bool allowSame)
         {
             if (!ntfs.HasBitmap) throw new InvalidDataException("Could not read the cluster bitmap, so free space is unknown.");
             string outDir = ResolveOutDir(drive, outArg, allowSame, 0);
