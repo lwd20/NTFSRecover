@@ -1,0 +1,28 @@
+Copyright (c) 2026 Jylees. All rights reserved.
+
+All source code, documentation, binaries, and other files in this repository
+(the "Software") are the property of the copyright holder.
+
+1. Viewing
+   Anyone may view the Software as published in this repository.
+
+2. Restrictions
+   Without prior written permission from the copyright holder, you may not:
+   - copy, modify, translate, or create derivative works of the Software,
+     in whole or in part;
+   - distribute, redistribute, sell, rent, or sublicense the Software or any
+     executable built from it;
+   - use the Software for any commercial purpose;
+   - remove or alter this copyright and license notice.
+
+3. GitHub Terms of Service
+   Viewing and forking within GitHub, to the extent granted by the GitHub
+   Terms of Service for public repositories, are permitted. The restrictions
+   in section 2 still apply to any such fork.
+
+4. No Warranty
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM,
+   DAMAGES, DATA LOSS, OR OTHER LIABILITY ARISING FROM THE USE OF THE SOFTWARE.
+
+For permission requests, please open an issue in this repository.
