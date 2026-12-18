@@ -3,7 +3,7 @@
 A Windows command-line tool that finds and recovers deleted files on NTFS drives.
 
 - The source drive is opened **read-only**.
-- Recovered files can only be saved to a **different drive** than the source, so nothing still left on the source gets overwritten.
+- Recovered files go to a **different drive** by default, so nothing still left on the source gets overwritten. If there is no other drive, you are asked first.
 - Builds with the C# compiler that ships with Windows. Nothing else to install.
 
 ## Download
@@ -13,6 +13,14 @@ Get `NtfsRecover.exe` from the [Releases](../../releases) page.
 ## Usage
 
 The tool reads the drive directly, so run it from an **administrator** Command Prompt or PowerShell. Running it with no arguments prints a short usage; `--help` shows everything.
+
+<p align="center">
+  <img width="900" alt="Recovering a deleted folder with NtfsRecover" src="https://github.com/user-attachments/assets/79d8035c-7648-4a9c-8afe-e52afda4f6fb" />
+  <br>
+  <sub>Recovering a deleted folder and putting the files back</sub>
+</p>
+
+### Examples
 
 ```powershell
 # Give the full path of the deleted file: it is found and recovered in one step,
@@ -29,9 +37,17 @@ The tool reads the drive directly, so run it from an **administrator** Command P
 
 # Narrow the list by name
 .\NtfsRecover.exe C: --name .jpg
+
+# Files deleted long ago: deep scan free space for photos and documents
+.\NtfsRecover.exe C: --carve
+
+# Look only in Windows previous versions (shadow copies)
+.\NtfsRecover.exe C:\Users\me\Documents\report.docx --shadow
 ```
 
 **Where files go:** by default to `<another drive>:\NtfsRecover-recovered`, picked automatically (a USB stick works). If there is no other drive, the tool asks before saving to the same drive, because that can overwrite other deleted files.
+
+### Options
 
 | Option | Description |
 |---|---|
@@ -83,6 +99,7 @@ $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 & $csc /nologo /out:test\MakeTestImage.exe test\MakeTestImage.cs
 test\MakeTestImage.exe test\test.img
 .\NtfsRecover.exe test\test.img --recover-all --out test\out
+.\NtfsRecover.exe test\test.img --carve --out test\out
 ```
 
 ## License
